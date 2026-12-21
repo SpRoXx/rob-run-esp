@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Runtime artifacts
+entry.json
+entry_pid*.json
+strhits.json
+*.log
+*.out
+*.err
+*.pid
+
+# Build output
+driver/*.obj
+driver/*.lib
+driver/*.exp
+driver/*.sys
+driver/*.pdb
+driver/*.ilk
+*.exe
+*.dll
+
+# Editors / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
