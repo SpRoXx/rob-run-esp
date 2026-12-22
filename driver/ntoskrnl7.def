@@ -1,0 +1,18 @@
+LIBRARY ntoskrnl.exe
+EXPORTS
+    ZwCreateSection
+    ZwMapViewOfSection
+    ZwCreateEvent
+    ObReferenceObjectByHandle
+    KeWaitForSingleObject
+    KeClearEvent
+    PsLookupProcessByProcessId
+    ObDereferenceObject
+    MmCopyVirtualMemory
+    IoGetCurrentProcess
+    PsGetProcessSectionBaseAddress
+    PsGetProcessPeb
+    ExQueueWorkItem
+    KeStackAttachProcess
+    KeUnstackDetachProcess
+    ZwQueryVirtualMemory

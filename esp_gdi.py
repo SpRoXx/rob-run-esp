@@ -6,7 +6,16 @@ focus, and costs a fraction of a millisecond per frame. Positions are smoothed
 and extrapolated between reader snapshots, which removes the low-tick stutter
 an internal cheat hides.
 
-Usage (from the repository root):
+Overlay detection surface:
+  - owned popup (hidden owner window, random class for both) with a random
+    class + title per run
+  - extended style WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST (no
+    TOOLWINDOW, no NOACTIVATE); shown with SW_SHOWNOACTIVATE
+  - WDA_EXCLUDEFROMCAPTURE so desktop/screen captures do not contain the boxes
+  - WM_PAINT triggers a full re-blit from the back buffer (no stale black
+    blocks after occlusion)
+
+Usage:
     python esp_gdi.py --fov 60 --fps 120
 entry.json must match the running game process. If it is stale, run locate.py.
 """
@@ -15,6 +24,7 @@ import argparse
 import ctypes
 import json
 import math
+import secrets
 import sys
 import time
 from ctypes import wintypes as wt
@@ -78,6 +88,8 @@ user32.FillRect.argtypes = [wt.HDC, ctypes.POINTER(wt.RECT), wt.HBRUSH]
 user32.FillRect.restype = ctypes.c_int
 user32.GetSystemMetrics.argtypes = [ctypes.c_int]
 user32.GetSystemMetrics.restype = ctypes.c_int
+user32.SetWindowDisplayAffinity.argtypes = [wt.HWND, wt.DWORD]
+user32.SetWindowDisplayAffinity.restype = wt.BOOL
 
 gdi32.CreateCompatibleDC.argtypes = [wt.HDC]
 gdi32.CreateCompatibleDC.restype = wt.HDC
@@ -110,7 +122,9 @@ SWP_NOMOVE = 0x0002
 SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
 HWND_TOPMOST = wt.HWND(-1 & 0xFFFFFFFFFFFFFFFF)
+HWND_TOP = 0
 SRCCOPY = 0x00CC0020
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
 
 KEY = 0x00010101  # COLORREF for RGB(1,1,1): the transparent color key
 
@@ -169,11 +183,16 @@ class Overlay:
         self.vfov = reader.vfov
         self.quiet = False
         self.need_full_clear = True
+        self.full_blit = False
+        self.last_full = 0.0
         self.blt_count = 0
         self.dirty_pixels = 0
 
         self.hinst = kernel32.GetModuleHandleW(None)
         self.wndproc = WNDPROC(self._proc)
+        # Random window class + title per run; nothing game- or cheat-named.
+        self.cls_name = "W" + secrets.token_hex(6)
+        self.wnd_title = secrets.token_hex(4)
         wc = WNDCLASSEXW()
         wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
         wc.style = 0
@@ -185,7 +204,7 @@ class Overlay:
         wc.hCursor = None
         wc.hbrBackground = None
         wc.lpszMenuName = None
-        wc.lpszClassName = "RobEspOverlay"
+        wc.lpszClassName = self.cls_name
         wc.hIconSm = None
         if not user32.RegisterClassExW(ctypes.byref(wc)):
             err = ctypes.get_last_error()
@@ -194,21 +213,47 @@ class Overlay:
 
         WS_EX_LAYERED = 0x00080000
         WS_EX_TRANSPARENT = 0x00000020
-        WS_EX_TOOLWINDOW = 0x00000080
         WS_EX_TOPMOST = 0x00000008
-        WS_EX_NOACTIVATE = 0x08000000
         WS_POPUP = 0x80000000
         WS_VISIBLE = 0x10000000
+
+        # Hidden owner: the overlay is an *owned* popup (not an ownerless
+        # top-level window) and, being owned, stays out of the taskbar / alt-tab
+        # without needing WS_EX_TOOLWINDOW. It also gets its own random class
+        # (no "Static" tell).
+        #
+        # WS_EX_TOPMOST is required for reliability: Windows clamps a background
+        # process's normal z-order changes below the *foreground* window, so a
+        # non-topmost overlay falls behind the game as soon as the game is
+        # activated. Extended style is therefore LAYERED | TRANSPARENT | TOPMOST
+        # (no TOOLWINDOW, no NOACTIVATE); shown with SW_SHOWNOACTIVATE.
+        self.owner_cls = "C" + secrets.token_hex(6)
+        owc = WNDCLASSEXW()
+        owc.cbSize = ctypes.sizeof(WNDCLASSEXW)
+        owc.style = 0
+        owc.lpfnWndProc = self.wndproc
+        owc.hinst = self.hinst
+        owc.lpszClassName = self.owner_cls
+        user32.RegisterClassExW(ctypes.byref(owc))
+        self.owner = user32.CreateWindowExW(
+            0, self.owner_cls, "", WS_POPUP, 0, 0, 0, 0, None, None, self.hinst, None,
+        )
         self.hwnd = user32.CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
-            "RobEspOverlay", "esp", WS_POPUP | WS_VISIBLE,
-            0, 0, self.width, self.height, None, None, self.hinst, None,
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST,
+            self.cls_name, self.wnd_title, WS_POPUP | WS_VISIBLE,
+            0, 0, self.width, self.height, self.owner, None, self.hinst, None,
         )
         if not self.hwnd:
             raise RuntimeError(f"CreateWindowExW failed err={ctypes.get_last_error()}")
         if not user32.SetLayeredWindowAttributes(self.hwnd, KEY, 0, 1):
             raise RuntimeError(f"SetLayeredWindowAttributes failed err={ctypes.get_last_error()}")
-        user32.ShowWindow(self.hwnd, 5)
+        # Keep the ESP boxes out of desktop captures (DXGI OutputDuplication /
+        # Windows.Graphics.Capture): EAC's capture worker uploads frames for
+        # server-side vision analysis, and this hides the overlay from them.
+        import os as _os
+        self.capture_excluded = False if _os.environ.get("ESP_NO_AFFINITY") else bool(
+            user32.SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE))
+        user32.ShowWindow(self.hwnd, 4)  # SW_SHOWNOACTIVATE
         user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, self.width, self.height,
                             SWP_NOACTIVATE | SWP_SHOWWINDOW)
 
@@ -268,6 +313,13 @@ class Overlay:
     def _proc(self, hwnd, msg, wparam, lparam):
         if msg == WM_ERASEBKGND:
             return 1
+        if msg == WM_PAINT:
+            # The layered window's surface is invalidated on occlusion /
+            # activation / DWM surface reset. The back buffer always holds the
+            # complete frame, so ask the loop for one full re-blit (otherwise
+            # exposed areas stay black blocks of pixels).
+            self.full_blit = True
+            return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
         if msg == WM_DESTROY:
             self.quit = True
             user32.PostQuitMessage(0)
@@ -518,10 +570,13 @@ class Overlay:
             self.draw_ms += ((t_draw - t_snap) * 1000.0 - self.draw_ms) * 0.05
             self.blt_ms += ((t_blt - t_draw) * 1000.0 - self.blt_ms) * 0.05
             self.snap_ms += ((t_snap - now) * 1000.0 - self.snap_ms) * 0.05
-            if now - last_top > 2.0:
-                user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
-                last_top = now
+            # Re-blit the whole window whenever Windows invalidated the surface
+            # (WM_PAINT: occlusion / activation / DWM surface reset) and at
+            # least once a second. Normal frames only blit dirty rects.
+            if self.full_blit or now - self.last_full > 1.0:
+                self.blit([(0, 0, self.width, self.height)])
+                self.full_blit = False
+                self.last_full = now
 
             if not self.quiet and now - self.last_stats >= 2.0:
                 d_fps = self.frame / (now - self.last_stats)
@@ -590,6 +645,7 @@ def main():
     r.start()
     ov = Overlay(r, fps=args.fps, predict=args.predict, smooth=args.smooth)
     ov.quiet = args.quiet
+    print(f"overlay hwnd={ov.hwnd:#x} class={ov.cls_name} capture_excluded={ov.capture_excluded}")
     ov.run()
     r.stop = True
     return 0

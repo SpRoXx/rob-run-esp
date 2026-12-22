@@ -22,7 +22,10 @@ HP_EVERY_S = 0.15
 DEAD_EVERY_S = 0.25
 NAME_EVERY_S = 1.0
 CHAIN_EVERY_S = 0.5
-READER_SLEEP_S = 0.006
+# One snapshot per game tick (~60 Hz) is plenty: the overlay interpolates and
+# extrapolates at monitor refresh. Halving the kernel round-trip rate halves the
+# time the unbacked, mapped kernel routine is executing between snapshots.
+READER_SLEEP_S = 0.014
 
 
 def cstr(mem, addr, n=64):

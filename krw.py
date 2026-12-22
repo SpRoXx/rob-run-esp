@@ -1,32 +1,68 @@
-import ctypes, ctypes.wintypes as wt, struct, sys, time, os, subprocess
+"""Driver-backed view of a target process: image base, modules, regions, scans.
+
+No handle is ever opened on the target process. Image base, PEB, region
+enumeration (OP_REGION) and every read go through the kmem7 shared-memory
+driver, so the target sees no foreign process handle or query.
+"""
+
+import ctypes
+import os
+import struct
+import sys
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kmem_client as kc
 
-k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-k32.OpenProcess.restype = wt.HANDLE
-k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
-k32.CloseHandle.argtypes = [wt.HANDLE]
+MEM_COMMIT = 0x1000
+MEM_PRIVATE = 0x20000
+READABLE = (0x02, 0x04, 0x08, 0x20, 0x40, 0x80)
 
-class MBI(ctypes.Structure):
-    _fields_ = [
-        ("BaseAddress", ctypes.c_void_p),
-        ("AllocationBase", ctypes.c_void_p),
-        ("AllocationProtect", wt.DWORD),
-        ("PartitionId", wt.WORD),
-        ("RegionSize", ctypes.c_size_t),
-        ("State", wt.DWORD),
-        ("Protect", wt.DWORD),
-        ("Type", wt.DWORD),
-    ]
-k32.VirtualQueryEx.restype = ctypes.c_size_t
-k32.VirtualQueryEx.argtypes = [wt.HANDLE, ctypes.c_void_p, ctypes.POINTER(MBI), ctypes.c_size_t]
 
 def find_pid(name="ROB RUN.exe"):
-    out = subprocess.check_output(["tasklist", "/FI", f"IMAGENAME eq {name}", "/FO", "CSV", "/NH"]).decode("mbcs", "replace")
-    for l in out.splitlines():
-        if l.startswith('"' + name + '"'):
-            return int(l.split('","')[1])
-    return None
+    """Find a process id by image name through a Toolhelp snapshot.
+
+    Only a snapshot handle is opened; no handle to the target process.
+    """
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", ctypes.c_uint32),
+            ("cntUsage", ctypes.c_uint32),
+            ("th32ProcessID", ctypes.c_uint32),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", ctypes.c_uint32),
+            ("cntThreads", ctypes.c_uint32),
+            ("th32ParentProcessID", ctypes.c_uint32),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", ctypes.c_uint32),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    k32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+    k32.Process32FirstW.restype = ctypes.c_int
+    k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.Process32NextW.restype = ctypes.c_int
+    k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+    k32.CloseHandle.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+    if snap in (None, ctypes.c_void_p(-1).value):
+        return None
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(entry)
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            if entry.szExeFile.lower() == name.lower():
+                return int(entry.th32ProcessID)
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+        return None
+    finally:
+        k32.CloseHandle(snap)
+
 
 class Game:
     def __init__(self, pid=None):
@@ -38,20 +74,18 @@ class Game:
             raise RuntimeError(f"get_base failed st={st}")
         self.exe = exe
         self.peb = peb
-        self.h = k32.OpenProcess(0x0400 | 0x0010, False, self.pid)  # QUERY_INFORMATION | VM_READ (metadata only)
         self.mods = {}
         self._load_modules()
         self.ga = self.mods.get("gameassembly.dll", (0, 0, ""))[0]
 
     def _load_modules(self):
-        peb = self.peb
-        ldr = self.rq(peb + 0x18)
-        head = ldr + 0x10
-        cur = self.rq(head)
-        for _ in range(500):
-            if not cur or cur == head:
-                break
-            try:
+        try:
+            ldr = self.rq(self.peb + 0x18)
+            head = ldr + 0x10
+            cur = self.rq(head)
+            for _ in range(500):
+                if not cur or cur == head:
+                    break
                 nxt = self.rq(cur)
                 base = self.rq(cur + 0x30)
                 size = struct.unpack("<I", self.rd(cur + 0x40, 4))[0]
@@ -59,8 +93,8 @@ class Game:
                 full = self.ustr(cur + 0x48)
                 self.mods[name.lower()] = (base, size, full)
                 cur = nxt
-            except Exception:
-                break
+        except Exception:
+            pass
 
     def rd(self, addr, n):
         data, st = kc.read_mem(self.pid, addr, n)
@@ -97,22 +131,28 @@ class Game:
         return data.decode("utf-8", "replace")
 
     def regions(self, private_only=False):
+        """Walk the target's address space via the driver's OP_REGION.
+
+        Returns [(base, size, protect, type), ...] for committed, readable,
+        non-guard regions. private_only keeps MEM_PRIVATE only (scans).
+        """
         out = []
-        addr = 0
-        mbi = MBI()
-        readable = (0x02, 0x04, 0x08, 0x20, 0x40, 0x80)
-        while True:
-            r = k32.VirtualQueryEx(self.h, ctypes.c_void_p(addr), ctypes.byref(mbi), ctypes.sizeof(mbi))
-            if not r:
+        addr = 0x10000
+        limit = 0x7FFFFFFF0000
+        while addr < limit:
+            info = kc.query_region(self.pid, addr)
+            if info is None:
                 break
-            base = mbi.BaseAddress or 0
-            if (mbi.State == 0x1000 and (mbi.Protect & 0x100) == 0
-                    and (mbi.Protect & 0xFF) in readable):
-                if not private_only or mbi.Type == 0x20000:
-                    out.append((base, mbi.RegionSize, mbi.Protect, mbi.Type))
-            addr = base + mbi.RegionSize
-            if addr <= base:
+            base, alloc_base, size, state, protect, mtype = info
+            if size == 0:
                 break
+            if state == MEM_COMMIT and (protect & 0x100) == 0 and (protect & 0xFF) in READABLE:
+                if not private_only or mtype == MEM_PRIVATE:
+                    out.append((base, size, protect, mtype))
+            nxt = base + size
+            if nxt <= addr:
+                break
+            addr = nxt
         return out
 
     def read_many_chunks(self, reqs, split_min=0x1000):
@@ -196,6 +236,7 @@ class Game:
             for i in np.nonzero(mask)[0]:
                 hits.append((addr + int(i) * 8, int(a[i])))
         return hits
+
 
 if __name__ == "__main__":
     g = Game()
